@@ -8,7 +8,7 @@ const GEMINI_OPENAI_PREFIX = '/v1beta/openai';
 export default async function handler(req: Request) {
   const url = new URL(req.url);
 
-  // 1. 处理 CORS 预检请求 (OPTIONS)
+  // 1. CORS 处理
   if (req.method === 'OPTIONS') {
     return new Response(null, {
       status: 204,
@@ -20,13 +20,13 @@ export default async function handler(req: Request) {
     });
   }
 
-  // 2. 健康检查 (当访问根路径或 /api/index 时)
-  // 注意：由于我们在 vercel.json 中将所有流量都导向这里，需要判断实际路径
-  if (url.pathname === '/' || url.pathname === '/api' || url.pathname === '/api/index') {
+  // 2. 健康检查
+  if (url.pathname === '/' || url.pathname === '/api/index') {
     return new Response(JSON.stringify({
         status: 'ok',
-        message: 'Gemini Proxy is running. Point your client to /v1/chat/completions',
-        current_path: url.pathname
+        message: 'Gemini Proxy is running.',
+        usage: 'Point your OpenAI client to /v1',
+        supported_models_hint: 'Try using gemini-1.5-flash or gemini-1.5-pro'
     }), {
       status: 200,
       headers: { 'Content-Type': 'application/json' },
@@ -34,58 +34,66 @@ export default async function handler(req: Request) {
   }
 
   try {
-    // 3. 路径映射逻辑
-    // 目标是将用户的请求 (如 /v1/chat/completions) 映射到 Google 的 /v1beta/openai/chat/completions
-    let targetPath = url.pathname;
+    // 3. 稳健的路径解析 (Regex)
+    // 无论前缀是什么 (如 /api/index/v1... 或 /v1...), 只要包含 /v1/ 或 /chat/ 就提取出来
+    let googlePath = '';
+    const path = url.pathname;
 
-    // 移除 Vercel 可能添加的前缀 /api/index (如果 rewrite 导致路径变化)
-    if (targetPath.startsWith('/api/index')) {
-        targetPath = targetPath.replace('/api/index', '');
+    // 匹配 /v1/ 后面的内容
+    const v1Match = path.match(/\/v1\/(.+)/);
+    // 匹配 /chat/ 后面的内容 (容错)
+    const chatMatch = path.match(/\/chat\/(.+)/);
+
+    if (v1Match) {
+        googlePath = `${GEMINI_OPENAI_PREFIX}/${v1Match[1]}`;
+    } else if (chatMatch) {
+        googlePath = `${GEMINI_OPENAI_PREFIX}/chat/${chatMatch[1]}`;
+    } else {
+        // 如果实在匹配不到，尝试默认处理，防止某些特殊客户端路径
+        // 比如直接请求 /models
+        if (path.endsWith('/models')) {
+            googlePath = `${GEMINI_OPENAI_PREFIX}/models`;
+        } else {
+             throw new Error(`Invalid path: ${path}. Must contain /v1/ or /chat/`);
+        }
     }
 
-    // 处理标准 OpenAI 路径 /v1/xxx
-    if (targetPath.startsWith('/v1/')) {
-       targetPath = GEMINI_OPENAI_PREFIX + targetPath.substring(3); // 移除 /v1，保留后续部分
-    } 
-    // 处理省略了 v1 的情况 /chat/completions
-    else if (targetPath.startsWith('/chat/')) {
-       targetPath = GEMINI_OPENAI_PREFIX + '/chat/' + targetPath.substring(6);
-    }
-    // 如果路径没有被处理，默认尝试直接拼接
-    else if (!targetPath.startsWith(GEMINI_OPENAI_PREFIX)) {
-       // 兜底策略：假设它是 v1 路径的一部分
-       targetPath = GEMINI_OPENAI_PREFIX + targetPath;
-    }
+    const targetUrl = new URL(googlePath + url.search, UPSTREAM_URL);
 
-    // 构建最终 URL
-    const targetUrl = new URL(targetPath + url.search, UPSTREAM_URL);
-
-    // 4. 处理 Headers
+    // 4. Headers 处理
     const headers = new Headers(req.headers);
     headers.delete('host');
     headers.delete('content-length');
     headers.delete('connection');
-    headers.delete('accept-encoding');
+    headers.delete('accept-encoding'); // 禁用压缩以防止透传解码问题
     headers.delete('x-vercel-id');
-    headers.delete('x-forwarded-for');
-
-    // 处理 API Key
+    
     const envKey = process.env.GEMINI_API_KEY;
     if (envKey && !headers.get('Authorization')) {
       headers.set('Authorization', `Bearer ${envKey}`);
     }
 
     // 5. 发起请求
-    console.log(`Proxying: ${req.method} ${url.pathname} -> ${targetUrl.toString()}`);
+    console.log(`Proxying: ${req.method} ${path} -> ${targetUrl.toString()}`);
     
     const upstreamResponse = await fetch(targetUrl.toString(), {
       method: req.method,
       headers: headers,
       body: req.method !== 'GET' && req.method !== 'HEAD' ? req.body : null,
-      redirect: 'follow',
     });
 
-    // 6. 返回响应
+    // 6. 错误处理增强
+    // 如果上游返回错误，尝试读取 body 并返回给客户端以便调试
+    if (!upstreamResponse.ok) {
+        const errorText = await upstreamResponse.text();
+        console.error(`Upstream Error ${upstreamResponse.status}:`, errorText);
+        return new Response(errorText, {
+            status: upstreamResponse.status,
+            headers: { 'Content-Type': 'application/json' }
+        });
+    }
+
+    // 7. 正常响应
     const responseHeaders = new Headers(upstreamResponse.headers);
     responseHeaders.set('Access-Control-Allow-Origin', '*');
 
@@ -96,10 +104,10 @@ export default async function handler(req: Request) {
     });
 
   } catch (error: any) {
-    console.error('Proxy Error:', error);
+    console.error('Proxy Internal Error:', error);
     return new Response(JSON.stringify({ 
-        error: error.message, 
-        detail: 'Internal Proxy Error' 
+        error: 'Proxy Internal Error', 
+        message: error.message 
     }), {
       status: 500,
       headers: { 'Content-Type': 'application/json' },
