@@ -1,12 +1,13 @@
 export const config = {
-  runtime: 'edge', // 使用 Edge Runtime 降低延迟
+  runtime: 'edge',
 };
 
-// Google Gemini 的 OpenAI 兼容 API 基础地址
 const UPSTREAM_URL = 'https://generativelanguage.googleapis.com';
 const GEMINI_OPENAI_PREFIX = '/v1beta/openai';
 
 export default async function handler(req: Request) {
+  const url = new URL(req.url);
+
   // 1. 处理 CORS 预检请求 (OPTIONS)
   if (req.method === 'OPTIONS') {
     return new Response(null, {
@@ -19,40 +20,44 @@ export default async function handler(req: Request) {
     });
   }
 
-  const url = new URL(req.url);
-
-  // 2. 首页健康检查
-  if (url.pathname === '/' || url.pathname === '/api/index') {
-    return new Response('Gemini Proxy is running. Point your OpenAI client to /v1/chat/completions', {
+  // 2. 健康检查 (当访问根路径或 /api/index 时)
+  // 注意：由于我们在 vercel.json 中将所有流量都导向这里，需要判断实际路径
+  if (url.pathname === '/' || url.pathname === '/api' || url.pathname === '/api/index') {
+    return new Response(JSON.stringify({
+        status: 'ok',
+        message: 'Gemini Proxy is running. Point your client to /v1/chat/completions',
+        current_path: url.pathname
+    }), {
       status: 200,
+      headers: { 'Content-Type': 'application/json' },
     });
   }
 
   try {
-    // 3. 构建上游 URL
-    // Google Gemini 的 OpenAI 兼容端点通常为 /v1beta/openai/chat/completions
-    // 我们需要将传入的 /v1/xxx 映射到 /v1beta/openai/xxx
-    
+    // 3. 路径映射逻辑
+    // 目标是将用户的请求 (如 /v1/chat/completions) 映射到 Google 的 /v1beta/openai/chat/completions
     let targetPath = url.pathname;
-    
-    // 修正 Vercel rewrite 带来的路径问题，如果在根路径
-    if (targetPath === '/api/index') {
-        targetPath = '/v1/chat/completions';
+
+    // 移除 Vercel 可能添加的前缀 /api/index (如果 rewrite 导致路径变化)
+    if (targetPath.startsWith('/api/index')) {
+        targetPath = targetPath.replace('/api/index', '');
     }
 
-    // 简单的路径修复和映射逻辑
+    // 处理标准 OpenAI 路径 /v1/xxx
     if (targetPath.startsWith('/v1/')) {
-       // 将 /v1/ 替换为 /v1beta/openai/
-       targetPath = GEMINI_OPENAI_PREFIX + targetPath.substring(3);
-    } else if (targetPath.startsWith('/chat/')) {
-       // 容错：如果客户端只发送了 /chat/completions
+       targetPath = GEMINI_OPENAI_PREFIX + targetPath.substring(3); // 移除 /v1，保留后续部分
+    } 
+    // 处理省略了 v1 的情况 /chat/completions
+    else if (targetPath.startsWith('/chat/')) {
        targetPath = GEMINI_OPENAI_PREFIX + '/chat/' + targetPath.substring(6);
-    } else if (!targetPath.startsWith(GEMINI_OPENAI_PREFIX)) {
-       // 如果不是 /v1 开头，也不是已经正确的路径，默认尝试修正为 /v1 请求进行处理
-       // 这里假设未匹配路径都映射到 /v1beta/openai 下
-       targetPath = GEMINI_OPENAI_PREFIX + targetPath; 
+    }
+    // 如果路径没有被处理，默认尝试直接拼接
+    else if (!targetPath.startsWith(GEMINI_OPENAI_PREFIX)) {
+       // 兜底策略：假设它是 v1 路径的一部分
+       targetPath = GEMINI_OPENAI_PREFIX + targetPath;
     }
 
+    // 构建最终 URL
     const targetUrl = new URL(targetPath + url.search, UPSTREAM_URL);
 
     // 4. 处理 Headers
@@ -61,19 +66,18 @@ export default async function handler(req: Request) {
     headers.delete('content-length');
     headers.delete('connection');
     headers.delete('accept-encoding');
-    
-    // 5. 处理认证
-    // Google 需要 API Key 在 Authorization 头或 key 参数中
-    // 客户端通常发送 Authorization: Bearer sk-xxx
-    // 如果 Vercel 环境变量中设置了 GEMINI_API_KEY，且客户端未传 Key，则自动注入
+    headers.delete('x-vercel-id');
+    headers.delete('x-forwarded-for');
+
+    // 处理 API Key
     const envKey = process.env.GEMINI_API_KEY;
     if (envKey && !headers.get('Authorization')) {
       headers.set('Authorization', `Bearer ${envKey}`);
     }
-    // 注意：如果客户端传的是 OpenAI 格式的 sk-xxx，Google 可能会报错，
-    // 客户端必须传真实的 Gemini API Key，或者完全依赖服务端的环境变量。
 
-    // 6. 发起请求
+    // 5. 发起请求
+    console.log(`Proxying: ${req.method} ${url.pathname} -> ${targetUrl.toString()}`);
+    
     const upstreamResponse = await fetch(targetUrl.toString(), {
       method: req.method,
       headers: headers,
@@ -81,11 +85,10 @@ export default async function handler(req: Request) {
       redirect: 'follow',
     });
 
-    // 7. 设置响应头
+    // 6. 返回响应
     const responseHeaders = new Headers(upstreamResponse.headers);
     responseHeaders.set('Access-Control-Allow-Origin', '*');
-    
-    // 8. 返回流式响应
+
     return new Response(upstreamResponse.body, {
       status: upstreamResponse.status,
       statusText: upstreamResponse.statusText,
@@ -93,8 +96,11 @@ export default async function handler(req: Request) {
     });
 
   } catch (error: any) {
-    console.error('Gemini Proxy Error:', error);
-    return new Response(JSON.stringify({ error: error.message || 'Internal Proxy Error' }), {
+    console.error('Proxy Error:', error);
+    return new Response(JSON.stringify({ 
+        error: error.message, 
+        detail: 'Internal Proxy Error' 
+    }), {
       status: 500,
       headers: { 'Content-Type': 'application/json' },
     });
