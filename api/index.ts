@@ -25,8 +25,7 @@ export default async function handler(req: Request) {
     return new Response(JSON.stringify({
         status: 'ok',
         message: 'Gemini Proxy is running.',
-        usage: 'Point your OpenAI client to /v1',
-        supported_models_hint: 'Try using gemini-1.5-flash or gemini-1.5-pro'
+        usage: 'Supports both OpenAI (/v1/...) and Native Gemini (/v1beta/...) paths.'
     }), {
       status: 200,
       headers: { 'Content-Type': 'application/json' },
@@ -34,27 +33,31 @@ export default async function handler(req: Request) {
   }
 
   try {
-    // 3. 稳健的路径解析 (Regex)
-    // 无论前缀是什么 (如 /api/index/v1... 或 /v1...), 只要包含 /v1/ 或 /chat/ 就提取出来
     let googlePath = '';
     const path = url.pathname;
 
-    // 匹配 /v1/ 后面的内容
-    const v1Match = path.match(/\/v1\/(.+)/);
-    // 匹配 /chat/ 后面的内容 (容错)
-    const chatMatch = path.match(/\/chat\/(.+)/);
+    // 3. 路由逻辑 (核心修改)
+    
+    // Case A: 原生 Google API 请求 (修复报错的关键)
+    // 你的客户端发送的是 /v1beta/models/...，这里直接透传，不做 OpenAI 转换
+    if (path.startsWith('/v1beta')) {
+        googlePath = path;
+    } 
+    // Case B: OpenAI 兼容请求 (以 /v1 或 /chat 开头)
+    // 这里将 /v1/chat/completions 映射到 Google 的兼容层
+    else {
+        const v1Match = path.match(/\/v1\/(.+)/);
+        const chatMatch = path.match(/\/chat\/(.+)/);
 
-    if (v1Match) {
-        googlePath = `${GEMINI_OPENAI_PREFIX}/${v1Match[1]}`;
-    } else if (chatMatch) {
-        googlePath = `${GEMINI_OPENAI_PREFIX}/chat/${chatMatch[1]}`;
-    } else {
-        // 如果实在匹配不到，尝试默认处理，防止某些特殊客户端路径
-        // 比如直接请求 /models
-        if (path.endsWith('/models')) {
+        if (v1Match) {
+            googlePath = `${GEMINI_OPENAI_PREFIX}/${v1Match[1]}`;
+        } else if (chatMatch) {
+            googlePath = `${GEMINI_OPENAI_PREFIX}/chat/${chatMatch[1]}`;
+        } else if (path.endsWith('/models')) {
             googlePath = `${GEMINI_OPENAI_PREFIX}/models`;
         } else {
-             throw new Error(`Invalid path: ${path}. Must contain /v1/ or /chat/`);
+             // 如果既不是 v1beta 也不是 v1/chat，才抛出路径错误
+             throw new Error(`Invalid path: ${path}. Request must start with /v1/ (OpenAI) or /v1beta/ (Native Gemini)`);
         }
     }
 
@@ -65,11 +68,13 @@ export default async function handler(req: Request) {
     headers.delete('host');
     headers.delete('content-length');
     headers.delete('connection');
-    headers.delete('accept-encoding'); // 禁用压缩以防止透传解码问题
+    headers.delete('accept-encoding');
     headers.delete('x-vercel-id');
     
+    // 自动注入 API Key (如果客户端没传)
     const envKey = process.env.GEMINI_API_KEY;
-    if (envKey && !headers.get('Authorization')) {
+    // 检查 Authorization 头或 URL 参数 key
+    if (envKey && !headers.get('Authorization') && !url.searchParams.has('key')) {
       headers.set('Authorization', `Bearer ${envKey}`);
     }
 
@@ -82,8 +87,7 @@ export default async function handler(req: Request) {
       body: req.method !== 'GET' && req.method !== 'HEAD' ? req.body : null,
     });
 
-    // 6. 错误处理增强
-    // 如果上游返回错误，尝试读取 body 并返回给客户端以便调试
+    // 6. 错误透传 (方便调试)
     if (!upstreamResponse.ok) {
         const errorText = await upstreamResponse.text();
         console.error(`Upstream Error ${upstreamResponse.status}:`, errorText);
